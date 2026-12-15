@@ -165,6 +165,17 @@ preconditions. A failure with neither stays red, which is how step 4 happened.
   of the target before the write, compared with the ledger, at the cost of one
   more call per write, or versions from both systems. 8 generated cases and one
   scenario.
+- **Unfinished events across an upgrade or a rollback.** Reported by the same
+  reader on 2026-12-15 and reproduced. Nothing here is fixed. The upgrade to
+  arrival numbers adds a column that says which event last changed each ledger
+  row. Rows written before the upgrade get zero, which means no event, so an
+  event left unfinished by the older version finds nothing newer than itself and
+  can write an old value over a new one. An event left unfinished under the
+  first published version is still treated as finished after an upgrade, so it
+  stays lost. A rollback fails loudly. The previous version cannot read a ledger
+  that the new version has migrated, and it stops at the first read. No test
+  crosses a version. Until one does, let every unfinished event finish before an
+  upgrade.
 - **Anything the generator does not vary.** Three or more events, a third
   system, echoes that arrive late or out of order, and two workers at once are
   not generated. A green case says nothing about them.
