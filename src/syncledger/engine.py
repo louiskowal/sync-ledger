@@ -2,12 +2,19 @@
 
 One inbound change, one decision. The ordering of the guards is the design:
 
-    1. Has this delivery been seen before?      -> at-least-once webhooks
+    1. Has this delivery been FINISHED before?  -> at-least-once webhooks
     2. Can this record be identified at all?    -> refuse to guess
     3. Is this our own write coming back?       -> break the echo loop
     4. Does the target already hold this content? -> avoid a pointless write
 
 Only a change that survives all four reaches the network.
+
+Guard 1 asks "finished", not "seen". An event id is marked done only after
+every target write has landed and been recorded. A worker that dies halfway
+leaves the event unfinished, and the provider's redelivery resumes it instead
+of being thrown away as a duplicate. On a resumed run the engine does not trust
+its own ledger about the targets: it reads the target first, because the write
+may have landed in the moment before the crash.
 """
 
 from __future__ import annotations
@@ -31,7 +38,7 @@ class Change:
 
 @dataclass(frozen=True)
 class Result:
-    action: str  # propagated | duplicate_delivery | unidentifiable | echo | already_current | failed
+    action: str  # propagated | duplicate_delivery | unidentifiable | echo | already_current | superseded | failed
     identity_key: str | None = None
     detail: str = ""
 
@@ -65,8 +72,12 @@ class SyncEngine:
 
         # 1. At-least-once delivery. Every webhook provider retries; a retry
         #    that writes a second time is a duplicate with a plausible story.
-        if not self.ledger.claim_event(change.event_id, now):
+        #    A retry of an event that never finished is the opposite case: it
+        #    is the only surviving copy of the change, so it is resumed.
+        stage = self.ledger.claim_event(change.event_id, now)
+        if stage == "done":
             return Result("duplicate_delivery", detail=change.event_id)
+        resumed = stage != "new"
 
         # 2. No key, no sync. A record we cannot identify would either create a
         #    duplicate or attach to the wrong person, and both are worse than
@@ -75,16 +86,29 @@ class SyncEngine:
             email=change.record.get("email"), phone=change.record.get("phone")
         )
         if key is None:
-            return Result("unidentifiable", detail="no email or phone")
+            return self._finish(change, Result("unidentifiable", detail="no email or phone"))
 
-        # 3. The loop breaker. If what we are being told matches what we last
-        #    wrote to this system, this event is our own echo.
-        if self.ledger.is_echo(key, change.system, change.record):
-            return Result("echo", key)
+        if stage != "accepted":
+            # 3. The loop breaker. If what we are being told matches what we
+            #    last wrote to this system, this event is our own echo.
+            if self.ledger.is_echo(key, change.system, change.record):
+                return self._finish(change, Result("echo", key))
 
-        # The source of truth for this change is now recorded, so that when the
-        # source system echoes our own confirmation back we recognise it too.
-        self.ledger.record_write(key, change.system, change.record, change.record.get("id"), now)
+            # The source of truth for this change is now recorded, so that when
+            # the source system echoes our own confirmation back we recognise
+            # it too. Recorded together with the fact that the guards passed:
+            # a resumed run must not mistake this record for an echo.
+            self.ledger.accept_event(
+                change.event_id, key, change.system, change.record, change.record.get("id"), now
+            )
+
+        else:
+            # Resuming an accepted event. If the source has sent a newer change
+            # since, that newer content is what the ledger holds for it, and
+            # finishing this older event now would overwrite new data with old.
+            source = self.ledger.get(key, change.system)
+            if source is None or source.content_hash != content_hash(change.record):
+                return self._finish(change, Result("superseded", key))
 
         targets = [n for n in self.systems if n != change.system]
         for name in targets:
@@ -93,7 +117,15 @@ class SyncEngine:
             #    same edit in both places.
             entry = self.ledger.get(key, name)
             if entry is not None and entry.content_hash == content_hash(change.record):
-                return Result("already_current", key, detail=name)
+                return self._finish(change, Result("already_current", key, detail=name))
+
+            if resumed:
+                # The last run may have died after the write landed and before
+                # it was recorded. The ledger cannot know, so ask the target.
+                landed = self._read(name, key)
+                if landed is not None and content_hash(landed) == content_hash(change.record):
+                    self.ledger.record_write(key, name, change.record, landed.get("id"), now)
+                    continue
 
             try:
                 remote_id = self.retry.run(
@@ -101,11 +133,24 @@ class SyncEngine:
                 )
             except Permanent as exc:
                 self.ledger.dead_letter(key, name, change.record, str(exc), now)
-                return Result("failed", key, detail=f"{name}: {exc}")
+                return self._finish(change, Result("failed", key, detail=f"{name}: {exc}"))
             except Exception as exc:  # retries exhausted
                 self.ledger.dead_letter(key, name, change.record, str(exc), now)
-                return Result("failed", key, detail=f"{name}: {exc}")
+                return self._finish(change, Result("failed", key, detail=f"{name}: {exc}"))
 
             self.ledger.record_write(key, name, change.record, remote_id, now)
 
-        return Result("propagated", key)
+        return self._finish(change, Result("propagated", key))
+
+    def _finish(self, change: Change, result: Result) -> Result:
+        """Every decision path ends here. A failed write counts as finished
+        because the dead letter table now holds it; an interrupted run never
+        reaches this line, which is exactly what lets the redelivery resume."""
+        self.ledger.complete_event(change.event_id)
+        return result
+
+    def _read(self, name: str, key: str) -> dict[str, Any] | None:
+        """What the target holds right now, if it can tell us. A system with no
+        read is written again; `upsert` is keyed, so that is safe, only wasteful."""
+        reader = getattr(self.systems[name], "get", None)
+        return None if reader is None else reader(key)

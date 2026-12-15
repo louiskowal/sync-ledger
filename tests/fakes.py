@@ -33,6 +33,11 @@ class FakeCRM:
         self.rows[identity_key] = {**record, "id": remote_id}
         return remote_id
 
+    def get(self, identity_key: str) -> dict[str, Any] | None:
+        """What this system holds now. Ground truth, independent of the ledger."""
+        row = self.rows.get(identity_key)
+        return None if row is None else dict(row)
+
     def echo(self, identity_key: str, event_id: str) -> Change:
         """The webhook this system fires after we wrote to it."""
         row = self.rows[identity_key]

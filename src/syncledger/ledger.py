@@ -32,9 +32,17 @@ CREATE TABLE IF NOT EXISTS ledger (
 
 -- Idempotency for at-least-once webhook delivery. Every real webhook provider
 -- retries, so an event id seen twice must be a no-op rather than a second write.
+-- But only once the work is finished. "Seen" and "done" are different facts: a
+-- worker can die between them, and the retry is then the only copy of the
+-- change. The stage says how far the event got:
+--   claimed   a worker picked it up, nothing durable has been decided yet
+--   accepted  it passed the guards and the source content is recorded
+--   done      every target was written and recorded, or the failure was
+--             dead-lettered. Only this stage makes a redelivery a duplicate.
 CREATE TABLE IF NOT EXISTS seen_events (
     event_id   TEXT PRIMARY KEY,
-    seen_at    INTEGER NOT NULL
+    seen_at    INTEGER NOT NULL,
+    stage      TEXT NOT NULL DEFAULT 'claimed'
 );
 
 -- Writes that exhausted their retries. A sync with no dead letter table drops
@@ -83,6 +91,12 @@ class Ledger:
         self._db = sqlite3.connect(path)
         self._db.row_factory = sqlite3.Row
         self._db.executescript(SCHEMA)
+        # A ledger file created before the stage column existed. Its events were
+        # all treated as finished, so that is what they stay.
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(seen_events)")}
+        if "stage" not in columns:
+            self._db.execute("ALTER TABLE seen_events ADD COLUMN stage TEXT NOT NULL DEFAULT 'done'")
+            self._db.commit()
 
     def close(self) -> None:
         self._db.close()
@@ -115,6 +129,17 @@ class Ledger:
         now: int,
     ) -> None:
         """Note what we just wrote, so we recognise it when it echoes back."""
+        self._upsert_entry(identity_key, system, record, remote_id, now)
+        self._db.commit()
+
+    def _upsert_entry(
+        self,
+        identity_key: str,
+        system: str,
+        record: dict[str, Any],
+        remote_id: str | None,
+        now: int,
+    ) -> None:
         self._db.execute(
             """
             INSERT INTO ledger (identity_key, system, remote_id, content_hash, revision, updated_at)
@@ -127,25 +152,59 @@ class Ledger:
             """,
             (identity_key, system, remote_id, content_hash(record), now),
         )
-        self._db.commit()
 
     # -- delivery idempotency ----------------------------------------------
 
-    def claim_event(self, event_id: str, now: int) -> bool:
-        """Claim a webhook delivery. False means it was already processed.
+    def claim_event(self, event_id: str, now: int) -> str:
+        """Claim a webhook delivery and say how far it got last time.
+
+        "new"       first time this event id is seen
+        "claimed"   seen before, the worker died before the guards decided
+        "accepted"  seen before, the guards passed, the targets are unfinished
+        "done"      finished. The only answer that makes this a duplicate.
 
         The INSERT is the lock. Checking then inserting would leave a window
         where two concurrent deliveries of the same retry both pass the check.
         """
         try:
             self._db.execute(
-                "INSERT INTO seen_events (event_id, seen_at) VALUES (?, ?)",
+                "INSERT INTO seen_events (event_id, seen_at, stage) VALUES (?, ?, 'claimed')",
                 (event_id, now),
             )
         except sqlite3.IntegrityError:
-            return False
+            row = self._db.execute(
+                "SELECT stage FROM seen_events WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            return row["stage"]
         self._db.commit()
-        return True
+        return "new"
+
+    def accept_event(
+        self,
+        event_id: str,
+        identity_key: str,
+        system: str,
+        record: dict[str, Any],
+        remote_id: str | None,
+        now: int,
+    ) -> None:
+        """Record the source content and the passed guards in ONE transaction.
+
+        Two commits here would bring the original bug back in a new place: a
+        crash between them leaves the source content recorded but the event
+        still "claimed", and the resumed run would then read its own record as
+        an echo and drop the change.
+        """
+        self._upsert_entry(identity_key, system, record, remote_id, now)
+        self._db.execute(
+            "UPDATE seen_events SET stage = 'accepted' WHERE event_id = ?", (event_id,)
+        )
+        self._db.commit()
+
+    def complete_event(self, event_id: str) -> None:
+        """The work for this event is finished. Redeliveries are now duplicates."""
+        self._db.execute("UPDATE seen_events SET stage = 'done' WHERE event_id = ?", (event_id,))
+        self._db.commit()
 
     # -- failures -----------------------------------------------------------
 

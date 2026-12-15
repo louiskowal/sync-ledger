@@ -35,6 +35,10 @@ class System(Protocol):
 
     def upsert(self, identity_key: str, record: dict[str, Any]) -> str: ...
 
+    # Optional: `get(identity_key) -> dict | None`, the record the system holds
+    # now. The engine uses it only when resuming an interrupted event, to learn
+    # whether the write landed before the crash.
+
 
 @dataclass
 class RetryPolicy:
