@@ -27,6 +27,10 @@ CREATE TABLE IF NOT EXISTS ledger (
     content_hash  TEXT NOT NULL,
     revision      INTEGER NOT NULL DEFAULT 0,
     updated_at    INTEGER NOT NULL,
+    -- The arrival number of the event whose handling last changed this row.
+    -- It is what lets a resumed event find out that the record moved on while
+    -- it was waiting to be redelivered.
+    changed_by    INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (identity_key, system)
 );
 
@@ -39,10 +43,13 @@ CREATE TABLE IF NOT EXISTS ledger (
 --   accepted  it passed the guards and the source content is recorded
 --   done      every target was written and recorded, or the failure was
 --             dead-lettered. Only this stage makes a redelivery a duplicate.
+-- arrival is the order in which events were first claimed. It is a counter the
+-- ledger owns, not a clock: it survives a restart, and no two events share one.
 CREATE TABLE IF NOT EXISTS seen_events (
     event_id   TEXT PRIMARY KEY,
     seen_at    INTEGER NOT NULL,
-    stage      TEXT NOT NULL DEFAULT 'claimed'
+    stage      TEXT NOT NULL DEFAULT 'claimed',
+    arrival    INTEGER NOT NULL DEFAULT 0
 );
 
 -- Writes that exhausted their retries. A sync with no dead letter table drops
@@ -84,6 +91,7 @@ class Entry:
     content_hash: str
     revision: int
     updated_at: int
+    changed_by: int = 0
 
 
 class Ledger:
@@ -96,6 +104,16 @@ class Ledger:
         columns = {row["name"] for row in self._db.execute("PRAGMA table_info(seen_events)")}
         if "stage" not in columns:
             self._db.execute("ALTER TABLE seen_events ADD COLUMN stage TEXT NOT NULL DEFAULT 'done'")
+            self._db.commit()
+        # A ledger file created before arrival numbers existed. Insertion order
+        # is the arrival order, and SQLite kept it as the rowid.
+        if "arrival" not in columns:
+            self._db.execute("ALTER TABLE seen_events ADD COLUMN arrival INTEGER NOT NULL DEFAULT 0")
+            self._db.execute("UPDATE seen_events SET arrival = rowid")
+            self._db.commit()
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(ledger)")}
+        if "changed_by" not in columns:
+            self._db.execute("ALTER TABLE ledger ADD COLUMN changed_by INTEGER NOT NULL DEFAULT 0")
             self._db.commit()
 
     def close(self) -> None:
@@ -127,9 +145,10 @@ class Ledger:
         record: dict[str, Any],
         remote_id: str | None,
         now: int,
+        event_id: str | None = None,
     ) -> None:
         """Note what we just wrote, so we recognise it when it echoes back."""
-        self._upsert_entry(identity_key, system, record, remote_id, now)
+        self._upsert_entry(identity_key, system, record, remote_id, now, event_id)
         self._db.commit()
 
     def _upsert_entry(
@@ -139,18 +158,20 @@ class Ledger:
         record: dict[str, Any],
         remote_id: str | None,
         now: int,
+        event_id: str | None = None,
     ) -> None:
         self._db.execute(
             """
-            INSERT INTO ledger (identity_key, system, remote_id, content_hash, revision, updated_at)
-            VALUES (?, ?, ?, ?, 1, ?)
+            INSERT INTO ledger (identity_key, system, remote_id, content_hash, revision, updated_at, changed_by)
+            VALUES (?, ?, ?, ?, 1, ?, ?)
             ON CONFLICT (identity_key, system) DO UPDATE SET
                 remote_id    = excluded.remote_id,
                 content_hash = excluded.content_hash,
                 revision     = ledger.revision + 1,
-                updated_at   = excluded.updated_at
+                updated_at   = excluded.updated_at,
+                changed_by   = excluded.changed_by
             """,
-            (identity_key, system, remote_id, content_hash(record), now),
+            (identity_key, system, remote_id, content_hash(record), now, self.arrival_of(event_id)),
         )
 
     # -- delivery idempotency ----------------------------------------------
@@ -168,7 +189,8 @@ class Ledger:
         """
         try:
             self._db.execute(
-                "INSERT INTO seen_events (event_id, seen_at, stage) VALUES (?, ?, 'claimed')",
+                "INSERT INTO seen_events (event_id, seen_at, stage, arrival) VALUES"
+                " (?, ?, 'claimed', (SELECT COALESCE(MAX(arrival), 0) + 1 FROM seen_events))",
                 (event_id, now),
             )
         except sqlite3.IntegrityError:
@@ -178,6 +200,15 @@ class Ledger:
             return row["stage"]
         self._db.commit()
         return "new"
+
+    def arrival_of(self, event_id: str | None) -> int:
+        """The order in which this event was first claimed. 0 when unknown."""
+        if event_id is None:
+            return 0
+        row = self._db.execute(
+            "SELECT arrival FROM seen_events WHERE event_id = ?", (event_id,)
+        ).fetchone()
+        return 0 if row is None else row["arrival"]
 
     def accept_event(
         self,
@@ -195,7 +226,7 @@ class Ledger:
         still "claimed", and the resumed run would then read its own record as
         an echo and drop the change.
         """
-        self._upsert_entry(identity_key, system, record, remote_id, now)
+        self._upsert_entry(identity_key, system, record, remote_id, now, event_id)
         self._db.execute(
             "UPDATE seen_events SET stage = 'accepted' WHERE event_id = ?", (event_id,)
         )

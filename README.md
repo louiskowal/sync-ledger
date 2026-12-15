@@ -13,7 +13,7 @@ contacts. It is not that client's code. It is the design, rebuilt in public,
 with the tests that prove the property holds.
 
 ```bash
-python3 -m pytest tests/ -q     # 146 tests, no dependencies beyond pytest
+python3 -m pytest tests/ -q     # 723 pass, 55 expected failures that mark two known limits
 ```
 
 ## The four guards
@@ -61,26 +61,113 @@ first. The repair, in the order it was made.
    the 146 tests, generated, not hand-written.
 5. **Test the tests.** Four deliberately broken engines were run against the
    suite, each with one line of the fix removed. The suite failed all four
-   (78, 33, 1 and 61 failing tests).
+   (78, 33, 1 and 61 failing tests). The "1" is the subject of the correction
+   below.
 
-The sweep found a second defect that nobody had reported. An interrupted event
-that is redelivered late, after a newer edit to the same record has already gone
-through, would have pushed the old content back over the new. A resumed event
-whose source content has moved on is now closed as `superseded`.
+While the fix was being written, reading the resumed path showed a second
+defect. An interrupted event that is redelivered late, after a newer edit to the
+same record has already gone through, would have pushed the old content back
+over the new. A hand-written test was added to pin it.
 
 The lesson that carries to other systems is short. A suite that only runs every
 operation to the end says nothing about the states in between, and a passing
 check is evidence only about the scenarios it contains.
+
+## The second report, and a correction
+
+The same reader came back later on 2026-12-15 with two findings. Both were right.
+
+**A new fault.** An event is claimed, the worker dies before the event is
+accepted, a newer edit to the same record goes through, and then the provider
+redelivers the first event. The old value was written over the new one. The
+check added that morning compared content, and an event killed before acceptance
+had left no content behind to compare.
+
+**A gap in the tests.** With that check removed, all 110 generated cases still
+passed. Only the one hand-written test noticed.
+
+The second finding exposed a false statement in this README. Until this commit
+the section above said that the sweep had found the newer-edit defect. It had
+not. The defect was found by reading the code, and the check, its hand-written
+test and the sweep were all added in the same step. The sweep replays one event
+with one content, so no run of it could reach a fault that needs two events. The
+mutation run of that morning showed it plainly. Removing the check failed
+exactly one test, the hand-written one, and that was recorded as "caught" when
+it should have been read as "no generated case can see this". The message of
+commit c70c346 carries the same wrong claim. It is left as it is and corrected
+here.
+
+What changed, in the order it was done.
+
+1. **Reproduce.** His scenario, run as he described it. The old value overwrote
+   the new one.
+2. **Widen the generator before fixing anything.** `tests/test_interleavings.py`
+   varies four things together. Where the first event is killed. What happens
+   before it is redelivered, which is a newer edit in the same system, an edit
+   in the other system, or a second webhook for the same edit. Where that later
+   event is killed. And which redelivery comes back last. That is 630 cases. No
+   expected result is written per case. One rule supplies it, the last edit a
+   person made wins and both systems hold it, and the check reads the two
+   systems, never the engine's own report. 135 of the 630 failed against the
+   engine as it was published.
+3. **Fix the reported fault.** The ledger now numbers events in the order they
+   are first claimed, and every ledger row records the number of the event that
+   last changed it. A resumed event is closed as `superseded` when a later
+   arrival has changed the record. The number is a counter the ledger owns. It
+   survives a restart and does not depend on a clock.
+4. **Let the generator disagree.** After that fix 69 cases still failed. 53 of
+   them carried one of the two limits listed below. 16 carried neither, and
+   those were a third fault that nobody had reported. A resumed event checked
+   only its own system's row, so an edit made in the other system and already
+   accepted was written over. The check now reads every system's row. This time
+   the claim is literal. The run that showed those 16 is what found the fault.
+5. **Test the tests again, group by group.** Seven broken engines, each run
+   against the hand-written tests, the first sweep and the wider generator
+   separately. The figure is the number of failing tests.
+
+| Broken engine | Hand-written | First sweep, 110 | Wider generator, 630 |
+|---|---|---|---|
+| M1 An unfinished event is treated as a duplicate | 6 | 72 | 198 |
+| M2 No read of the target on a resumed run | 1 | 32 | 0 |
+| M3 The superseded check is removed | 1 | 0 | 194 |
+| M4 The echo guard runs again on an accepted event | 4 | 56 | 118 |
+| M5 The superseded check reads the source row only | 0 | 0 | 16 |
+| M6 The superseded check ignores content | 1 | 0 | 0 |
+| M7 Arrival compared with `>=` in place of `>` | 0 | 0 | 0 |
+
+Read the zeros, not the totals. The wider generator checks what the two systems
+hold and not how many writes it took, so it cannot see M2. The first sweep
+counts writes and can. M5 is caught by generated cases only. M6 changes what the
+engine reports, and I have not found a sequence where it changes what the
+systems hold. One hand-written test checks the report. M7 survives everything. I
+believe it changes nothing that can be observed, because a row carries an
+event's own number only when that event wrote it, with that event's content.
+That is an argument and not a test.
+
+The generator is not narrowed until it is green. A failing case is reported as
+an expected failure only when the test itself observed one of two named
+preconditions. A failure with neither stays red, which is how step 4 happened.
 
 ### What this still does not solve
 
 - **Two workers resuming the same unfinished event at once.** Both would write
   the same content, which is safe because `upsert` is keyed, but wasteful. A
   lease on the event row is the production answer.
-- **A first delivery that arrives out of order.** With no version number from
-  the source, an older edit delivered late for the first time is
-  indistinguishable from a new one. The supersede check covers resumed events
-  only.
+- **An event the ledger never saw arrive.** A worker killed before the claim is
+  written leaves no trace, and an older edit delivered late for the first time
+  looks the same. Either way an old edit can arrive after a newer one and win.
+  The cure is a version number from the source system. 45 generated cases and
+  one two-line scenario fail for this reason and are reported as expected
+  failures.
+- **The same record edited in both systems before either edit is synced.** The
+  engine writes each edit over the other. The two systems end up holding each
+  other's value and nothing is reported. No crash is needed. The cure is a read
+  of the target before the write, compared with the ledger, at the cost of one
+  more call per write, or versions from both systems. 8 generated cases and one
+  scenario.
+- **Anything the generator does not vary.** Three or more events, a third
+  system, echoes that arrive late or out of order, and two workers at once are
+  not generated. A green case says nothing about them.
 - **Real process death.** The tests model a kill as an exception no handler can
   catch, at the boundary of each step. Atomicity inside a step rests on a single
   SQLite transaction, which the tests assume and do not prove.
@@ -147,6 +234,7 @@ tests/
   test_identity.py    normalisation, including the extension bug
   test_delivery.py    retries, rate limits, dead letters
   test_interruption.py  the worker dies halfway, at every step
+  test_interleavings.py the worker dies halfway AND something else happens first
 ```
 
 Built by [Louis Kowal](https://lkautomate.com).

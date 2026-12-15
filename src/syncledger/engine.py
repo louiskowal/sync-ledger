@@ -88,6 +88,28 @@ class SyncEngine:
         if key is None:
             return self._finish(change, Result("unidentifiable", detail="no email or phone"))
 
+        if resumed:
+            # An unfinished event is redelivered whenever the provider gets to
+            # it, which can be after a later change to the same record has been
+            # taken in. The ledger knows: a row for this record was last changed
+            # by an event that ARRIVED after this one. Finishing this event now
+            # would push old content over new, so it is closed instead.
+            #
+            # Every system's row is checked, not only the source's. A later edit
+            # made in the other system changes that system's row first, and for
+            # a while that is the only trace of it. An event killed before
+            # acceptance left no content behind to compare either, which is why
+            # the order of arrival is recorded and not inferred from content.
+            arrived = self.ledger.arrival_of(change.event_id)
+            for name in self.systems:
+                row = self.ledger.get(key, name)
+                if (
+                    row is not None
+                    and row.changed_by > arrived
+                    and row.content_hash != content_hash(change.record)
+                ):
+                    return self._finish(change, Result("superseded", key, detail=name))
+
         if stage != "accepted":
             # 3. The loop breaker. If what we are being told matches what we
             #    last wrote to this system, this event is our own echo.
@@ -101,14 +123,6 @@ class SyncEngine:
             self.ledger.accept_event(
                 change.event_id, key, change.system, change.record, change.record.get("id"), now
             )
-
-        else:
-            # Resuming an accepted event. If the source has sent a newer change
-            # since, that newer content is what the ledger holds for it, and
-            # finishing this older event now would overwrite new data with old.
-            source = self.ledger.get(key, change.system)
-            if source is None or source.content_hash != content_hash(change.record):
-                return self._finish(change, Result("superseded", key))
 
         targets = [n for n in self.systems if n != change.system]
         for name in targets:
@@ -124,7 +138,9 @@ class SyncEngine:
                 # it was recorded. The ledger cannot know, so ask the target.
                 landed = self._read(name, key)
                 if landed is not None and content_hash(landed) == content_hash(change.record):
-                    self.ledger.record_write(key, name, change.record, landed.get("id"), now)
+                    self.ledger.record_write(
+                        key, name, change.record, landed.get("id"), now, change.event_id
+                    )
                     continue
 
             try:
@@ -138,7 +154,7 @@ class SyncEngine:
                 self.ledger.dead_letter(key, name, change.record, str(exc), now)
                 return self._finish(change, Result("failed", key, detail=f"{name}: {exc}"))
 
-            self.ledger.record_write(key, name, change.record, remote_id, now)
+            self.ledger.record_write(key, name, change.record, remote_id, now, change.event_id)
 
         return self._finish(change, Result("propagated", key))
 
